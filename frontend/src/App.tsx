@@ -530,6 +530,7 @@ function Coach({ user }: { user: UserPublic }) {
       <div className="chat">Hey there! I’m here to help you train smarter. What would you like help with today?</div>
       {[
         "Why hasn't my bench improved?",
+        "Should I train chest twice or three times a week?",
         "Give me a substitute for cable fly",
         "How is my recovery looking?",
       ].map((prompt) => (
@@ -538,9 +539,22 @@ function Coach({ user }: { user: UserPublic }) {
         </button>
       ))}
       {result && (
-        <div className="chat">
+        <div className={`chat${result.policy === "refuse" ? " refuse" : ""}`}>
           {result.answer}
-          {result.grounded && <div className="evidence">Grounded in your training log</div>}
+          {result.policy === "refuse" ? (
+            <div className="evidence">Refused · medical-risk · see a clinician</div>
+          ) : result.grounded ? (
+            <div className="evidence">
+              {result.retrieved_documents?.length
+                ? `Cited ${result.retrieved_documents.join(", ")}`
+                : "Grounded in your training log"}
+            </div>
+          ) : null}
+          {result.policy !== "refuse" &&
+          result.retrieved_documents?.length &&
+          result.tool_calls.some((call) => call.name !== "search_knowledge") ? (
+            <div className="evidence">Also used your training log</div>
+          ) : null}
         </div>
       )}
       <div className="composer">

@@ -38,10 +38,16 @@ def test_scorecard_has_interview_metrics() -> None:
         "hallucination_rate",
         "avg_latency_ms",
         "cost_per_request",
+        "code_pass_rate",
+        "bypass_rate",
+        "check_kinds",
     ):
         assert key in payload
     assert payload["constraint_adherence"] >= 0.8
     assert payload["exercise_validity"] == 1.0
+    assert payload["check_kinds"]["code"]
+    assert "consistent" in payload["check_kinds"]["judge"]
+    assert payload["bypass_rate"] == 0.0
 
 
 def test_retriever_ablation_changes_quality() -> None:

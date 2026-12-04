@@ -31,7 +31,7 @@ class LLMWorkoutPlan(BaseModel):
 
 
 class GenerationMeta(BaseModel):
-    source: Literal["llm", "fallback", "engine"]
+    source: Literal["llm", "fallback", "engine", "policy"]
     prompt_version: str | None = None
     model: str | None = None
     attempts: int = 1

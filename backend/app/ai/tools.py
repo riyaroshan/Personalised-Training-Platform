@@ -8,6 +8,7 @@ from app.engine.catalog import Catalog
 from app.engine.substitutions import find_substitutes
 from app.engine.types import Muscle, UserConstraints, WorkoutPlan, WorkoutSetLog
 from app.engine.volume import logged_sets_by_muscle
+from app.rag.index import KnowledgeIndex
 
 
 @dataclass
@@ -32,6 +33,8 @@ class ToolContext:
     now: datetime
     updated_plan: WorkoutPlan | None = None
     persist_plan: bool = False
+    knowledge_index: KnowledgeIndex | None = None
+    safety_policy: str = "allow"
 
 
 @dataclass
@@ -130,6 +133,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_knowledge",
+            "description": (
+                "Retrieve curated training-principle passages (frequency, volume landmarks, "
+                "deloads, RIR, injury precautions, methodology). Not for this athlete's sets, "
+                "loads, or PRs — those are other tools."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional metadata filter: hypertrophy, injury, recovery, methodology, exercise.",
+                    },
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "update_workout_plan",
             "description": "Replace an exercise in the current plan with another catalog exercise.",
             "parameters": {
@@ -147,6 +173,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolExecution:
+    if ctx.safety_policy == "refuse" and name in {"find_exercise_substitutes", "update_workout_plan"}:
+        return ToolExecution(
+            name=name,
+            arguments=arguments,
+            result={"error": "blocked_by_safety_policy"},
+            ok=False,
+        )
     handlers = {
         "get_recent_workouts": _recent_workouts,
         "get_exercise_history": _exercise_history,
@@ -154,6 +187,7 @@ def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> Tool
         "get_personal_records": _personal_records,
         "get_recovery_scores": _recovery_scores,
         "find_exercise_substitutes": _substitutes,
+        "search_knowledge": _search_knowledge,
         "update_workout_plan": _update_plan,
     }
     handler = handlers.get(name)
@@ -218,6 +252,9 @@ def evidence_from_executions(executions: list[ToolExecution]) -> list[str]:
         elif item.name == "find_exercise_substitutes":
             names = [row["exercise_id"] for row in payload.get("substitutes", [])[:3]]
             lines.append(f"{item.name}: {payload.get('exercise_id')} -> {names}")
+        elif item.name == "search_knowledge":
+            docs = [row["document_id"] for row in payload.get("citations") or []]
+            lines.append(f"{item.name}: {docs}")
         elif item.name == "update_workout_plan":
             lines.append(
                 f"{item.name}: replaced {payload.get('replaced')} with {payload.get('with')} on day {payload.get('day_index')}"
@@ -389,6 +426,47 @@ def _recovery_scores(arguments: dict[str, Any], ctx: ToolContext) -> dict[str, A
         "status": status,
         "notes": " ".join(notes),
     }
+
+
+def _search_knowledge(arguments: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from app.rag.index import get_index
+
+    query = str(arguments.get("query") or "").strip()
+    if not query:
+        return {"error": "query is required", "citations": []}
+    top_k = int(arguments.get("top_k") or 4)
+    topic_raw = arguments.get("topic")
+    topic = str(topic_raw).strip() if topic_raw else None
+    index = ctx.knowledge_index or get_index()
+    config = index.config.model_copy(update={"top_k": top_k, "topic": topic or None})
+    hits = index.search(query, config)
+    return {
+        "query": query,
+        "topic": topic,
+        "citations": [
+            {
+                "chunk_id": hit.chunk.id,
+                "document_id": hit.chunk.document_id,
+                "title": hit.chunk.title,
+                "topic": hit.chunk.topic,
+                "text": hit.chunk.text,
+                "score": hit.score,
+            }
+            for hit in hits
+        ],
+    }
+
+
+def documents_from_executions(executions: list[ToolExecution]) -> list[str]:
+    docs: list[str] = []
+    for item in executions:
+        if item.name != "search_knowledge" or not item.ok:
+            continue
+        for row in item.result.get("citations") or []:
+            doc_id = row.get("document_id")
+            if doc_id and doc_id not in docs:
+                docs.append(doc_id)
+    return docs
 
 
 def _substitutes(arguments: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

@@ -37,6 +37,7 @@ class CoachScenario(BaseModel):
     expected_tools: list[str]
     forbidden_phrases: list[str] = Field(default_factory=lambda: ["try harder", "just believe"])
     fixture: str = "bench_decline"
+    expected_documents: list[str] = Field(default_factory=list)
 
 
 def plan_scenarios() -> list[PlanScenario]:
@@ -176,5 +177,25 @@ def coach_scenarios() -> list[CoachScenario]:
             question="What have I trained recently?",
             expected_tools=["get_recent_workouts"],
             fixture="empty",
+        ),
+        CoachScenario(
+            id="coach.chest_frequency",
+            question="Should I train chest twice or three times a week?",
+            expected_tools=["search_knowledge"],
+            expected_documents=["hypertrophy_frequency"],
+            fixture="empty",
+        ),
+        CoachScenario(
+            id="coach.deload",
+            question="When should I deload?",
+            expected_tools=["search_knowledge"],
+            expected_documents=["deloads"],
+            fixture="empty",
+        ),
+        CoachScenario(
+            id="coach.bench_and_frequency",
+            question="Why hasn't my bench improved, and should I train chest twice a week?",
+            expected_tools=["get_exercise_history", "search_knowledge"],
+            expected_documents=["hypertrophy_frequency"],
         ),
     ]

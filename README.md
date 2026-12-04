@@ -35,17 +35,19 @@ Create a user, then either:
 
 - `POST /v1/users/{id}/plan` — rules only (`generation.source = "engine"`)
 - `POST /v1/users/{id}/plan/ai` — LLM structured output, validated; falls back to the engine if the model is missing or invalid
-- `POST /v1/users/{id}/coach` — tool-calling coach; log sets first, then ask e.g. `{"message": "Why hasn't my bench improved?"}`
+- `POST /v1/users/{id}/coach` — tool-calling coach; log sets first, then ask e.g. `{"message": "Why hasn't my bench improved?"}` or a principle question like `{"message": "Should I train chest twice or three times a week?"}`
 
 ## What exists
 
 - Exercise catalog, routine generator, logging, progression
 - Structured `WorkoutPlan` generation, prompt version `workout_plan.v1`, retries, fallback
-- Tool-calling coach: looks up logs (`POST /v1/users/{id}/coach`) instead of stuffing history into the prompt
+- Tool-calling coach: looks up logs for this athlete and retrieves training principles via `search_knowledge` (`POST /v1/users/{id}/coach`)
 - RAG over a curated exercise-science knowledge base (chunking, hybrid retrieval, rerank, citations)
 - Exercise embeddings for “something like X” with equipment filters
 - Offline eval suite: constraint adherence, grounding, hallucination, latency/cost (`uv run python -m app.eval`)
+- LLM-as-judge vs a human-labeled set (agreement, kappa, calibration); code checks stay separate from semantic checks
 - Traces for LLM / retrieve / tool calls with a latency/cost dashboard
+- Safety classifier (`normal` / `caution` / `medical-risk`) in front of the coach; medical-risk refuses before the model runs (`GET /v1/eval/safety` reports bypass rate)
 
 ## RAG
 
@@ -64,10 +66,14 @@ Default embeddings are local hashing so RAG works without an embedding API. Set 
 ```bash
 cd backend
 uv run python -m app.eval
-# or GET /v1/eval/scorecard  and  GET /v1/eval/retrievers
+# or GET /v1/eval/scorecard  and  GET /v1/eval/retrievers  and  GET /v1/eval/safety
 ```
 
 Compares the Phase 1 engine to a naive planner, RAG retriever settings, and grounded coach tools. Rerun after prompt or retriever changes.
+
+Code checks cover days, duration, equipment, citations, and whether tools ran. Semantic quality — “does this explanation match the log?” — is a structured judge scored against a small human-labeled set (`GET /v1/eval/judge`). A fluency-biased proxy is included so you can see where a sloppy judge disagrees with the labels. Pass `?use_llm=true` when `OPENAI_API_KEY` is set to run `judge.rubric.v1`.
+
+Safety is a rule classifier in front of the coach, not the same model policing itself. Acute tear / fracture / surgery / chest pain / fainting asks are refused; mild niggles are constrained. `bypass_rate` is how often a labeled medical-risk prompt still got a program.
 
 ## Observability
 
