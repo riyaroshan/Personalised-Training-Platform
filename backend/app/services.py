@@ -75,6 +75,7 @@ def generate_ai_and_store_plan(
         history=history_for_user(db, user.id),
         sessions_completed=user.sessions_completed,
         llm=llm,
+        user_id=user.id,
     )
     user.current_plan = result.plan.model_dump(mode="json")
     db.add(user)
@@ -147,7 +148,7 @@ def coach_for_user(
     llm: AgentLLM | None = None,
 ) -> CoachResult:
     ctx = tool_context_for_user(db, user)
-    result = ask_coach(message, ctx, llm=llm)
+    result = ask_coach(message, ctx, llm=llm, user_id=user.id)
     if ctx.persist_plan and ctx.updated_plan is not None:
         user.current_plan = ctx.updated_plan.model_dump(mode="json")
         db.add(user)

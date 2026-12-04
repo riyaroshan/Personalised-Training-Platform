@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from app.obs.tracing import TraceRecorder
 from app.rag.index import KnowledgeIndex, get_index
 from app.rag.retrieve import RetrieverConfig, RetrievedChunk
 
@@ -20,6 +21,7 @@ class RagAnswer(BaseModel):
     citations: list[Citation]
     retriever: RetrieverConfig
     source: str
+    trace_id: str | None = None
 
 
 def answer_question(
@@ -27,10 +29,13 @@ def answer_question(
     *,
     config: RetrieverConfig | None = None,
     index: KnowledgeIndex | None = None,
+    user_id: str | None = None,
 ) -> RagAnswer:
     index = index or get_index()
     config = config or index.config
-    hits = index.search(question, config)
+    trace = TraceRecorder("rag", user_id=user_id, prompt_version="rag.hybrid.v1", request_text=question)
+    with trace.span("retrieve", hybrid=config.hybrid, rerank=config.rerank, top_k=config.top_k):
+        hits = index.search(question, config)
     citations = [
         Citation(
             chunk_id=hit.chunk.id,
@@ -42,11 +47,18 @@ def answer_question(
         )
         for hit in hits
     ]
+    answer = _extractive_answer(question, hits)
+    docs = [item.document_id for item in citations]
+    trace.retrieved_documents = docs
+    trace.response_preview = answer
+    trace.source = "rag_extractive"
+    trace.evaluation = {"cited": bool(citations), "document_count": len(docs)}
     return RagAnswer(
-        answer=_extractive_answer(question, hits),
+        answer=answer,
         citations=citations,
         retriever=config,
         source="rag_extractive",
+        trace_id=trace.finish(),
     )
 
 

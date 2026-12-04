@@ -19,6 +19,7 @@ from app.ai.tools import (
 )
 from app.config import settings
 from app.engine.types import Muscle
+from app.obs.tracing import TraceRecorder
 
 
 class CoachReply(BaseModel):
@@ -33,6 +34,7 @@ class CoachResult(BaseModel):
     tool_calls: list[dict[str, Any]]
     generation: GenerationMeta
     plan_updated: bool = False
+    trace_id: str | None = None
 
 
 def ask_coach(
@@ -41,11 +43,29 @@ def ask_coach(
     *,
     llm: AgentLLM | None = None,
     max_steps: int | None = None,
+    user_id: str | None = None,
 ) -> CoachResult:
     prompt = get_prompt(CURRENT_COACH_PROMPT)
+    trace = TraceRecorder("coach", user_id=user_id, prompt_version=prompt.id, request_text=message)
+    result = _ask_coach_inner(message, ctx, llm=llm, max_steps=max_steps, prompt=prompt, trace=trace)
+    _fill_coach_trace(trace, result)
+    result.trace_id = trace.finish()
+    result.generation.trace_id = result.trace_id
+    return result
+
+
+def _ask_coach_inner(
+    message: str,
+    ctx: ToolContext,
+    *,
+    llm: AgentLLM | None,
+    max_steps: int | None,
+    prompt,
+    trace: TraceRecorder,
+) -> CoachResult:
     budget = max_steps or settings.agent_max_steps
     if llm is None:
-        return _heuristic_coach(message, ctx, prompt.id, reason="llm_unavailable")
+        return _heuristic_coach(message, ctx, prompt.id, reason="llm_unavailable", trace=trace)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": prompt.system},
@@ -58,16 +78,17 @@ def ask_coach(
 
     for _step in range(budget):
         try:
-            turn = llm.complete(messages, TOOL_SCHEMAS)
+            with trace.span("llm.complete"):
+                turn = llm.complete(messages, TOOL_SCHEMAS)
         except Exception as exc:
             errors.append(str(exc))
-            return _heuristic_coach(message, ctx, prompt.id, reason="llm_failed", errors=errors)
+            return _heuristic_coach(message, ctx, prompt.id, reason="llm_failed", errors=errors, trace=trace)
         tokens_in += turn.input_tokens
         tokens_out += turn.output_tokens
         if turn.tool_calls:
             messages.append(_assistant_tool_message(turn))
             for request in turn.tool_calls:
-                execution = execute_tool(request.name, request.arguments, ctx)
+                execution = _traced_tool(request.name, request.arguments, ctx, trace)
                 executions.append(execution)
                 messages.append(
                     {
@@ -79,7 +100,7 @@ def ask_coach(
             continue
         if not executions:
             errors.append("ungrounded: model answered without tools")
-            return _heuristic_coach(message, ctx, prompt.id, reason="ungrounded", errors=errors)
+            return _heuristic_coach(message, ctx, prompt.id, reason="ungrounded", errors=errors, trace=trace)
         reply = _parse_reply(turn.content)
         evidence = evidence_from_executions(executions)
         return CoachResult(
@@ -100,7 +121,7 @@ def ask_coach(
         )
 
     errors.append("max_steps")
-    return _heuristic_coach(message, ctx, prompt.id, reason="max_steps", errors=errors)
+    return _heuristic_coach(message, ctx, prompt.id, reason="max_steps", errors=errors, trace=trace)
 
 
 def _heuristic_coach(
@@ -110,8 +131,14 @@ def _heuristic_coach(
     *,
     reason: str,
     errors: list[str] | None = None,
+    trace: TraceRecorder | None = None,
 ) -> CoachResult:
-    executions = [execute_tool(name, arguments, ctx) for name, arguments in _select_tools(message, ctx)]
+    executions: list[ToolExecution] = []
+    for name, arguments in _select_tools(message, ctx):
+        if trace is not None:
+            executions.append(_traced_tool(name, arguments, ctx, trace))
+        else:
+            executions.append(execute_tool(name, arguments, ctx))
     evidence = evidence_from_executions(executions)
     return CoachResult(
         answer=_compose_answer(message, executions),
@@ -128,6 +155,28 @@ def _heuristic_coach(
         ),
         plan_updated=ctx.persist_plan,
     )
+
+
+def _traced_tool(name: str, arguments: dict[str, Any], ctx: ToolContext, trace: TraceRecorder) -> ToolExecution:
+    with trace.span(f"tool.{name}", tool=name):
+        execution = execute_tool(name, arguments, ctx)
+    if trace.spans:
+        trace.spans[-1]["meta"]["ok"] = execution.ok
+    return execution
+
+
+def _fill_coach_trace(trace: TraceRecorder, result: CoachResult) -> None:
+    trace.model = result.generation.model
+    trace.source = result.generation.source
+    trace.input_tokens = result.generation.input_tokens
+    trace.output_tokens = result.generation.output_tokens
+    trace.response_preview = result.answer
+    trace.tool_calls = result.tool_calls
+    trace.evaluation = {"grounded": result.grounded, "tool_count": len(result.tool_calls)}
+    if result.generation.fallback_reason:
+        trace.status = "fallback"
+        trace.fallback_reason = result.generation.fallback_reason
+
 
 
 def _select_tools(message: str, ctx: ToolContext) -> list[tuple[str, dict[str, Any]]]:

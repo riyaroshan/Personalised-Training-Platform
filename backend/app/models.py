@@ -62,3 +62,27 @@ class LoggedSet(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     workout: Mapped[Workout] = relationship(back_populates="sets")
+
+
+class AiTrace(Base):
+    __tablename__ = "ai_traces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    prompt_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="ok")
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    request_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retrieved_documents: Mapped[list] = mapped_column(JSON, default=list)
+    tool_calls: Mapped[list] = mapped_column(JSON, default=list)
+    evaluation: Mapped[dict] = mapped_column(JSON, default=dict)
+    fallback_reason: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    spans: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))

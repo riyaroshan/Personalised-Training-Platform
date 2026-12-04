@@ -45,6 +45,7 @@ Create a user, then either:
 - RAG over a curated exercise-science knowledge base (chunking, hybrid retrieval, rerank, citations)
 - Exercise embeddings for “something like X” with equipment filters
 - Offline eval suite: constraint adherence, grounding, hallucination, latency/cost (`uv run python -m app.eval`)
+- Traces for LLM / retrieve / tool calls with a latency/cost dashboard
 
 ## RAG
 
@@ -67,6 +68,16 @@ uv run python -m app.eval
 ```
 
 Compares the Phase 1 engine to a naive planner, RAG retriever settings, and grounded coach tools. Rerun after prompt or retriever changes.
+
+## Observability
+
+Every coach, RAG, and AI-plan request writes a trace (`prompt_version`, tokens, cost, latency, retrieved docs, tool calls).
+
+```bash
+GET /v1/traces/{trace_id}
+GET /v1/traces?user_id=...
+GET /v1/obs/dashboard
+```
 
 
 ## Proposed Structure

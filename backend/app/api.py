@@ -7,7 +7,8 @@ from app.ai.schemas import GenerationMeta
 from app.db import get_db
 from app.engine.catalog import CATALOG
 from app.engine.types import UserConstraints, WorkoutPlan
-from app.models import LoggedSet, User, Workout
+from app.models import AiTrace, LoggedSet, User, Workout
+from app.obs.tracing import dashboard, trace_public
 from app.rag.answer import RagAnswer, ablate, answer_question
 from app.rag.exercises import compare_substitutes, similar_exercises
 from app.rag.index import get_index
@@ -318,6 +319,29 @@ def embedding_similar(payload: SimilarQuery) -> dict:
             for exercise, score in embeddings
         ],
     }
+
+
+@router.get("/traces")
+def list_traces(user_id: str | None = None, kind: str | None = None, db: Session = Depends(get_db)) -> list[dict]:
+    query = db.query(AiTrace).order_by(AiTrace.created_at.desc())
+    if user_id:
+        query = query.filter(AiTrace.user_id == user_id)
+    if kind:
+        query = query.filter(AiTrace.kind == kind)
+    return [trace_public(row) for row in query.limit(50).all()]
+
+
+@router.get("/traces/{trace_id}")
+def get_trace(trace_id: str, db: Session = Depends(get_db)) -> dict:
+    row = db.get(AiTrace, trace_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return trace_public(row)
+
+
+@router.get("/obs/dashboard")
+def obs_dashboard(db: Session = Depends(get_db)) -> dict:
+    return dashboard(db)
 
 
 @router.get("/eval/scorecard")

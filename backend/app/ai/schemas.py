@@ -39,3 +39,4 @@ class GenerationMeta(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     attempt_errors: list[str] = Field(default_factory=list)
+    trace_id: str | None = None
