@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from app.ai.prompts import CURRENT_COACH_PROMPT
 from app.main import app
 
 
@@ -33,7 +34,7 @@ def test_coach_trace_explains_tools_and_prompt() -> None:
     assert trace.status_code == 200, trace.text
     payload = trace.json()
     assert payload["kind"] == "coach"
-    assert payload["prompt_version"] == "coach_tools.v1"
+    assert payload["prompt_version"] == CURRENT_COACH_PROMPT
     assert payload["user_id"] == user_id
     names = [item["name"] for item in payload["tool_calls"]]
     assert "get_exercise_history" in names
@@ -54,6 +55,23 @@ def test_rag_trace_records_retrieved_documents() -> None:
     assert payload["kind"] == "rag"
     assert "hypertrophy_frequency" in payload["retrieved_documents"]
     assert payload["evaluation"]["cited"] is True
+
+
+def test_coach_knowledge_trace_records_retrieved_documents() -> None:
+    user_id = _user()
+    response = client.post(
+        f"/v1/users/{user_id}/coach",
+        json={"message": "Should I train chest twice or three times a week?"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "hypertrophy_frequency" in body["retrieved_documents"]
+    payload = client.get(f"/v1/traces/{body['trace_id']}").json()
+    assert payload["kind"] == "coach"
+    assert "hypertrophy_frequency" in payload["retrieved_documents"]
+    assert payload["evaluation"]["retrieved"] is True
+    names = [item["name"] for item in payload["tool_calls"]]
+    assert "search_knowledge" in names
 
 
 def test_dashboard_has_latency_and_eval_fields() -> None:

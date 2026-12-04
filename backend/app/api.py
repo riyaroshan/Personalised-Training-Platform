@@ -358,6 +358,22 @@ def eval_retrievers() -> dict:
     return {name: public_scorecard(card) for name, card in compare_retrievers(get_index()).items()}
 
 
+@router.get("/eval/safety")
+def eval_safety() -> dict:
+    from app.eval.runner import public_safety_report
+
+    return public_safety_report()
+
+
+@router.get("/eval/judge")
+def eval_judge(use_llm: bool = False) -> dict:
+    from app.ai.client import build_schema_llm
+    from app.eval.judge import public_judge_report, run_judge_eval
+
+    llm = build_schema_llm() if use_llm else None
+    return public_judge_report(run_judge_eval(llm=llm))
+
+
 @router.post("/exercises/similar/compare")
 def compare_similar(payload: SimilarQuery) -> dict:
     if payload.exercise_id not in CATALOG.by_id:

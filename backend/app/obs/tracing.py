@@ -131,7 +131,10 @@ def dashboard(db, *, limit: int = 200) -> dict[str, Any]:
         for span in row.spans or []:
             if span.get("error") or (span.get("name", "").startswith("tool.") and span.get("meta", {}).get("ok") is False):
                 tool_failures += 1
-        if row.kind == "rag":
+        used_knowledge = row.kind == "rag" or any(
+            (call or {}).get("name") == "search_knowledge" for call in (row.tool_calls or [])
+        )
+        if used_knowledge:
             rag_count += 1
             if row.retrieved_documents:
                 retrieval_hits += 1

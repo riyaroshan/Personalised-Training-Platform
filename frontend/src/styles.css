@@ -235,6 +235,9 @@ button { cursor: pointer; }
   white-space: pre-wrap;
   line-height: 1.45;
 }
+.chat.refuse {
+  border: 1px solid #c45c4a;
+}
 .evidence { color: var(--muted); font-size: 12px; margin-top: 8px; }
 .composer {
   display: flex;

@@ -79,4 +79,7 @@ export type CoachResult = {
   tool_calls: { name: string; arguments: Record<string, unknown>; ok: boolean }[];
   generation: { source: string; prompt_version: string | null; fallback_reason: string | null };
   plan_updated: boolean;
+  retrieved_documents?: string[];
+  risk?: string;
+  policy?: string;
 };

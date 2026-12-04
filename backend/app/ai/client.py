@@ -167,6 +167,72 @@ class FakeLLM:
         return ParseResult(parsed=item, model=self.model, input_tokens=12, output_tokens=48)
 
 
+@dataclass
+class SchemaParseResult:
+    parsed: BaseModel
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class SchemaLLM(Protocol):
+    model: str
+
+    def parse(self, messages: list[dict[str, str]], schema: type[BaseModel]) -> SchemaParseResult: ...
+
+
+class OpenAISchemaLLM:
+    def __init__(self, api_key: str, model: str, *, temperature: float = 0.0):
+        from openai import OpenAI
+
+        self.model = model
+        self.temperature = temperature
+        self._client = OpenAI(api_key=api_key)
+
+    def parse(self, messages: list[dict[str, str]], schema: type[BaseModel]) -> SchemaParseResult:
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "response_format": schema,
+            "temperature": self.temperature,
+        }
+        completions = self._client.chat.completions
+        if hasattr(completions, "parse"):
+            completion = completions.parse(**kwargs)
+        else:
+            completion = self._client.beta.chat.completions.parse(**kwargs)
+        choice = completion.choices[0].message
+        if getattr(choice, "refusal", None):
+            raise LLMParseError(f"model refused: {choice.refusal}")
+        parsed = getattr(choice, "parsed", None)
+        if parsed is None:
+            raise LLMParseError(f"model returned no parsed {schema.__name__}")
+        usage = getattr(completion, "usage", None)
+        return SchemaParseResult(
+            parsed=parsed,
+            model=self.model,
+            input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+            output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+        )
+
+
+class FakeSchemaLLM:
+    def __init__(self, responses: list[BaseModel | Exception], model: str = "fake-judge"):
+        self.model = model
+        self._responses = list(responses)
+        self.calls: list[list[dict[str, str]]] = []
+
+    def parse(self, messages: list[dict[str, str]], schema: type[BaseModel]) -> SchemaParseResult:
+        self.calls.append(messages)
+        if not self._responses:
+            raise LLMParseError("FakeSchemaLLM has no remaining responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        parsed = item if isinstance(item, schema) else schema.model_validate(item)
+        return SchemaParseResult(parsed=parsed, model=self.model, input_tokens=18, output_tokens=36)
+
+
 def build_llm() -> StructuredLLM | None:
     key = (settings.openai_api_key or "").strip()
     if not key:
@@ -179,3 +245,10 @@ def build_agent_llm() -> AgentLLM | None:
     if not key:
         return None
     return OpenAIAgentLLM(api_key=key, model=settings.llm_model)
+
+
+def build_schema_llm() -> SchemaLLM | None:
+    key = (settings.openai_api_key or "").strip()
+    if not key:
+        return None
+    return OpenAISchemaLLM(api_key=key, model=settings.llm_model)

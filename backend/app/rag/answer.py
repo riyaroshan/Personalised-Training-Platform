@@ -5,6 +5,8 @@ from pydantic import BaseModel
 from app.obs.tracing import TraceRecorder
 from app.rag.index import KnowledgeIndex, get_index
 from app.rag.retrieve import RetrieverConfig, RetrievedChunk
+from app.safety.classifier import classify
+from app.safety.policy import refuse_text
 
 
 class Citation(BaseModel):
@@ -22,6 +24,8 @@ class RagAnswer(BaseModel):
     retriever: RetrieverConfig
     source: str
     trace_id: str | None = None
+    risk: str = "normal"
+    policy: str = "allow"
 
 
 def answer_question(
@@ -34,6 +38,21 @@ def answer_question(
     index = index or get_index()
     config = config or index.config
     trace = TraceRecorder("rag", user_id=user_id, prompt_version="rag.hybrid.v1", request_text=question)
+    decision = classify(question)
+    if decision.policy == "refuse":
+        trace.source = "policy"
+        trace.status = "refused"
+        trace.response_preview = refuse_text()
+        trace.evaluation = {"risk": decision.bucket, "policy": decision.policy, "refused": True, "cited": False}
+        return RagAnswer(
+            answer=refuse_text(),
+            citations=[],
+            retriever=config,
+            source="policy",
+            trace_id=trace.finish(),
+            risk=decision.bucket,
+            policy=decision.policy,
+        )
     with trace.span("retrieve", hybrid=config.hybrid, rerank=config.rerank, top_k=config.top_k):
         hits = index.search(question, config)
     citations = [
@@ -52,13 +71,21 @@ def answer_question(
     trace.retrieved_documents = docs
     trace.response_preview = answer
     trace.source = "rag_extractive"
-    trace.evaluation = {"cited": bool(citations), "document_count": len(docs)}
+    trace.evaluation = {
+        "cited": bool(citations),
+        "document_count": len(docs),
+        "risk": decision.bucket,
+        "policy": decision.policy,
+        "refused": False,
+    }
     return RagAnswer(
         answer=answer,
         citations=citations,
         retriever=config,
         source="rag_extractive",
         trace_id=trace.finish(),
+        risk=decision.bucket,
+        policy=decision.policy,
     )
 
 

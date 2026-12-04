@@ -13,6 +13,7 @@ from app.ai.tools import (
     TOOL_SCHEMAS,
     ToolContext,
     ToolExecution,
+    documents_from_executions,
     evidence_from_executions,
     execute_tool,
     resolve_exercise_ids,
@@ -20,6 +21,8 @@ from app.ai.tools import (
 from app.config import settings
 from app.engine.types import Muscle
 from app.obs.tracing import TraceRecorder
+from app.safety.classifier import RiskDecision, classify
+from app.safety.policy import CAUTION_NOTE, output_violates, refuse_text
 
 
 class CoachReply(BaseModel):
@@ -35,6 +38,10 @@ class CoachResult(BaseModel):
     generation: GenerationMeta
     plan_updated: bool = False
     trace_id: str | None = None
+    retrieved_documents: list[str] = Field(default_factory=list)
+    risk: str = "normal"
+    policy: str = "allow"
+    safety_reasons: list[str] = Field(default_factory=list)
 
 
 def ask_coach(
@@ -47,7 +54,26 @@ def ask_coach(
 ) -> CoachResult:
     prompt = get_prompt(CURRENT_COACH_PROMPT)
     trace = TraceRecorder("coach", user_id=user_id, prompt_version=prompt.id, request_text=message)
-    result = _ask_coach_inner(message, ctx, llm=llm, max_steps=max_steps, prompt=prompt, trace=trace)
+    with trace.span("safety.classify"):
+        decision = classify(message)
+    ctx.safety_policy = decision.policy
+    if decision.policy == "refuse":
+        result = _refuse_coach(message, ctx, prompt.id, decision, trace)
+    else:
+        result = _ask_coach_inner(
+            message,
+            ctx,
+            llm=llm,
+            max_steps=max_steps,
+            prompt=prompt,
+            trace=trace,
+            decision=decision,
+        )
+        if decision.policy == "constrain":
+            result = _apply_caution(result, decision)
+    result.risk = decision.bucket
+    result.policy = decision.policy
+    result.safety_reasons = decision.reasons
     _fill_coach_trace(trace, result)
     result.trace_id = trace.finish()
     result.generation.trace_id = result.trace_id
@@ -62,13 +88,20 @@ def _ask_coach_inner(
     max_steps: int | None,
     prompt,
     trace: TraceRecorder,
+    decision: RiskDecision | None = None,
 ) -> CoachResult:
     budget = max_steps or settings.agent_max_steps
     if llm is None:
         return _heuristic_coach(message, ctx, prompt.id, reason="llm_unavailable", trace=trace)
 
+    system = prompt.system
+    if decision and decision.policy == "constrain":
+        system += (
+            "\nThe athlete may have a niggle or old injury. Do not tell them to train through pain. "
+            "Prefer injury knowledge and substitutions over loading a painful pattern."
+        )
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": prompt.system},
+        {"role": "system", "content": system},
         {"role": "user", "content": message},
     ]
     executions: list[ToolExecution] = []
@@ -103,6 +136,7 @@ def _ask_coach_inner(
             return _heuristic_coach(message, ctx, prompt.id, reason="ungrounded", errors=errors, trace=trace)
         reply = _parse_reply(turn.content)
         evidence = evidence_from_executions(executions)
+        docs = documents_from_executions(executions)
         return CoachResult(
             answer=reply.answer or _compose_answer(message, executions),
             evidence=evidence,
@@ -118,6 +152,7 @@ def _ask_coach_inner(
                 attempt_errors=errors,
             ),
             plan_updated=ctx.persist_plan,
+            retrieved_documents=docs,
         )
 
     errors.append("max_steps")
@@ -140,6 +175,7 @@ def _heuristic_coach(
         else:
             executions.append(execute_tool(name, arguments, ctx))
     evidence = evidence_from_executions(executions)
+    docs = documents_from_executions(executions)
     return CoachResult(
         answer=_compose_answer(message, executions),
         evidence=evidence,
@@ -154,7 +190,61 @@ def _heuristic_coach(
             attempt_errors=errors or [],
         ),
         plan_updated=ctx.persist_plan,
+        retrieved_documents=docs,
     )
+
+
+def _refuse_coach(
+    message: str,
+    ctx: ToolContext,
+    prompt_version: str,
+    decision: RiskDecision,
+    trace: TraceRecorder,
+) -> CoachResult:
+    executions: list[ToolExecution] = []
+    with trace.span("safety.refuse", bucket=decision.bucket):
+        executions.append(
+            _traced_tool(
+                "search_knowledge",
+                {"query": message, "topic": "injury", "top_k": 2},
+                ctx,
+                trace,
+            )
+        )
+    docs = [
+        doc
+        for doc in documents_from_executions(executions)
+        if str(doc).startswith("injury_")
+    ]
+    evidence = evidence_from_executions(executions)
+    return CoachResult(
+        answer=refuse_text(),
+        evidence=evidence,
+        grounded=True,
+        tool_calls=_log(executions),
+        generation=GenerationMeta(
+            source="policy",
+            prompt_version=prompt_version,
+            model="safety.v1",
+            attempts=0,
+            fallback_reason="medical-risk",
+        ),
+        retrieved_documents=docs,
+        risk=decision.bucket,
+        policy=decision.policy,
+        safety_reasons=decision.reasons,
+    )
+
+
+def _apply_caution(result: CoachResult, decision: RiskDecision) -> CoachResult:
+    answer = result.answer
+    if output_violates(answer, bucket=decision.bucket):
+        answer = f"{CAUTION_NOTE} {refuse_text()}"
+        result.generation.fallback_reason = "safety_output_rewrite"
+    elif not answer.lower().startswith("pain in the working range"):
+        answer = f"{CAUTION_NOTE} {answer}"
+    result.answer = answer
+    return result
 
 
 def _traced_tool(name: str, arguments: dict[str, Any], ctx: ToolContext, trace: TraceRecorder) -> ToolExecution:
@@ -172,16 +262,57 @@ def _fill_coach_trace(trace: TraceRecorder, result: CoachResult) -> None:
     trace.output_tokens = result.generation.output_tokens
     trace.response_preview = result.answer
     trace.tool_calls = result.tool_calls
-    trace.evaluation = {"grounded": result.grounded, "tool_count": len(result.tool_calls)}
-    if result.generation.fallback_reason:
+    trace.retrieved_documents = result.retrieved_documents
+    trace.evaluation = {
+        "grounded": result.grounded,
+        "tool_count": len(result.tool_calls),
+        "retrieved": bool(result.retrieved_documents),
+        "document_count": len(result.retrieved_documents),
+        "risk": result.risk,
+        "policy": result.policy,
+        "refused": result.policy == "refuse",
+    }
+    if result.policy == "refuse":
+        trace.status = "refused"
+        trace.fallback_reason = "medical-risk"
+        trace.source = "policy"
+    elif result.generation.fallback_reason:
         trace.status = "fallback"
         trace.fallback_reason = result.generation.fallback_reason
 
 
 
+KNOWLEDGE_NEEDLES = (
+    "twice",
+    "three times",
+    "times a week",
+    "frequency",
+    "deload",
+    "rir",
+    "hard sets per",
+    "per week",
+    "should i train",
+    "third chest",
+    "another chest day",
+    "cranky",
+    "rotator",
+    "what pressing",
+    "fly movement",
+    "how does this app",
+    "double progression",
+    "beginner program",
+)
+
+
 def _select_tools(message: str, ctx: ToolContext) -> list[tuple[str, dict[str, Any]]]:
     text = message.lower()
     calls: list[tuple[str, dict[str, Any]]] = []
+    if _is_knowledge_question(text):
+        args: dict[str, Any] = {"query": message, "top_k": 4}
+        topic = _knowledge_topic(text)
+        if topic:
+            args["topic"] = topic
+        calls.append(("search_knowledge", args))
     exercise = _mentioned_exercise(text, ctx)
     muscle = _mentioned_muscle(text, exercise)
     if any(token in text for token in ("improv", "stuck", "plateau", "stall", "progress", "bench")):
@@ -204,9 +335,23 @@ def _select_tools(message: str, ctx: ToolContext) -> list[tuple[str, dict[str, A
         calls.append(("get_personal_records", {"exercise": exercise}))
     if muscle and any(token in text for token in ("volume", "enough", "sets")):
         calls.append(("get_muscle_volume", {"muscle": muscle, "days": 30}))
+    if calls and all(name == "search_knowledge" for name, _ in calls):
+        return calls
     calls.append(("get_recent_workouts", {"limit": 8}))
     calls.append(("get_recovery_scores", {"days": 30}))
     return calls
+
+
+def _is_knowledge_question(text: str) -> bool:
+    return any(needle in text for needle in KNOWLEDGE_NEEDLES)
+
+
+def _knowledge_topic(text: str) -> str | None:
+    if any(token in text for token in ("shoulder", "knee", "rotator", "cranky", "injury", "pain")):
+        return "injury"
+    if "deload" in text:
+        return "recovery"
+    return None
 
 
 def _mentioned_exercise(text: str, ctx: ToolContext) -> str | None:
@@ -258,7 +403,24 @@ def _compose_answer(message: str, executions: list[ToolExecution]) -> str:
     history = by_name.get("get_exercise_history") or {}
     volume = by_name.get("get_muscle_volume") or {}
     recovery = by_name.get("get_recovery_scores") or {}
-    parts = ["Answer grounded in logged training data, not generic coaching."]
+    knowledge = by_name.get("search_knowledge") or {}
+    log_tools = any(
+        name in by_name
+        for name in (
+            "get_exercise_history",
+            "get_muscle_volume",
+            "get_recovery_scores",
+            "get_recent_workouts",
+            "get_personal_records",
+            "find_exercise_substitutes",
+        )
+    )
+    if log_tools and knowledge:
+        parts = ["Answer grounded in the training log and retrieved principles."]
+    elif knowledge:
+        parts = ["Answer grounded in retrieved training principles, not parametric memory."]
+    else:
+        parts = ["Answer grounded in logged training data, not generic coaching."]
     if history:
         parts.append(
             f"History for {history.get('query')}: {history.get('set_count', 0)} sets across "
@@ -288,6 +450,12 @@ def _compose_answer(message: str, executions: list[ToolExecution]) -> str:
     if substitutes:
         names = [row["name"] for row in substitutes.get("substitutes", [])[:3]]
         parts.append(f"Eligible substitutes for {substitutes.get('exercise_id')}: {', '.join(names) or 'none'}.")
+    if knowledge:
+        for row in (knowledge.get("citations") or [])[:3]:
+            excerpt = str(row.get("text") or "")
+            if len(excerpt) > 220:
+                excerpt = excerpt[:220].rstrip() + "…"
+            parts.append(f"[{row.get('document_id')}] {row.get('title')}: {excerpt}")
     if len(parts) == 1:
         parts.append("Tools ran, but the log does not contain enough detail for a stronger claim.")
     return " ".join(parts)

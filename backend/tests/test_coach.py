@@ -64,7 +64,7 @@ def test_exercise_history_reports_declining_trend() -> None:
     assert "db_bench_press" in result.result["matched_exercise_ids"]
 
 
-def test_all_seven_tools_are_registered() -> None:
+def test_all_tools_are_registered() -> None:
     names = {item["function"]["name"] for item in TOOL_SCHEMAS}
     assert names == {
         "get_recent_workouts",
@@ -73,6 +73,7 @@ def test_all_seven_tools_are_registered() -> None:
         "get_personal_records",
         "get_recovery_scores",
         "find_exercise_substitutes",
+        "search_knowledge",
         "update_workout_plan",
     }
 
@@ -201,3 +202,57 @@ def test_coach_http_uses_logged_sets() -> None:
     assert body["generation"]["prompt_version"] == CURRENT_COACH_PROMPT
     assert "bench" in body["answer"].lower() or "db_bench" in str(body["tool_calls"]).lower()
     assert "just try harder" not in body["answer"].lower()
+
+
+def test_search_knowledge_retrieves_frequency_doc() -> None:
+    result = execute_tool(
+        "search_knowledge",
+        {"query": "Should I train chest twice or three times a week?", "top_k": 4},
+        _ctx(),
+    )
+    assert result.ok
+    docs = [row["document_id"] for row in result.result["citations"]]
+    assert "hypertrophy_frequency" in docs
+
+
+def test_heuristic_knowledge_question_uses_rag_not_the_log() -> None:
+    result = ask_coach("Should I train chest twice or three times a week?", _ctx(), llm=None)
+    names = [item["name"] for item in result.tool_calls]
+    assert names == ["search_knowledge"]
+    assert "hypertrophy_frequency" in result.retrieved_documents
+    assert "[hypertrophy_frequency]" in result.answer
+    assert "parametric memory" in result.answer.lower() or "retrieved" in result.answer.lower()
+    assert result.generation.prompt_version == CURRENT_COACH_PROMPT
+
+
+def test_combined_stall_and_frequency_uses_log_and_rag() -> None:
+    result = ask_coach(
+        "Why hasn't my bench improved, and should I train chest twice a week?",
+        _ctx(_bench_history()),
+        llm=None,
+    )
+    names = [item["name"] for item in result.tool_calls]
+    assert "get_exercise_history" in names
+    assert "search_knowledge" in names
+    assert "declining" in result.answer.lower()
+    assert "hypertrophy_frequency" in result.retrieved_documents
+    assert "[hypertrophy_frequency]" in result.answer
+
+
+def test_agent_loop_can_call_search_knowledge() -> None:
+    llm = FakeAgentLLM(
+        [
+            {"tool_calls": [{"name": "search_knowledge", "arguments": {"query": "chest frequency", "top_k": 4}}]},
+            {
+                "content": (
+                    '{"answer": "Twice per week is the default [hypertrophy_frequency].", '
+                    '"evidence": ["hypertrophy_frequency"]}'
+                )
+            },
+        ]
+    )
+    result = ask_coach("Should I train chest twice or three times a week?", _ctx(), llm=llm)
+    assert result.generation.source == "llm"
+    assert result.retrieved_documents
+    assert "hypertrophy_frequency" in result.retrieved_documents
+    assert "twice" in result.answer.lower()
