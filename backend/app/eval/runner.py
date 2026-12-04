@@ -13,6 +13,8 @@ from app.engine.generator import generate_plan
 from app.engine.types import Equipment, Goal, TrainingAge, UserConstraints, WorkoutSetLog
 from app.engine.validate import validate_plan
 from app.eval.naive import naive_plan
+from app.obs.cost import estimate_cost
+from app.obs.tracing import silence_tracing
 from app.eval.scenarios import (
     NO_BARBELL,
     CoachScenario,
@@ -25,10 +27,6 @@ from app.eval.scenarios import (
 from app.rag.answer import answer_question
 from app.rag.index import KnowledgeIndex
 from app.rag.retrieve import RetrieverConfig
-
-GPT4O_MINI_INPUT = 0.15 / 1_000_000
-GPT4O_MINI_OUTPUT = 0.60 / 1_000_000
-
 
 class CaseResult(BaseModel):
     id: str
@@ -57,10 +55,6 @@ class Scorecard(BaseModel):
     results: list[CaseResult]
 
 
-def estimate_cost(input_tokens: int, output_tokens: int) -> float:
-    return round(input_tokens * GPT4O_MINI_INPUT + output_tokens * GPT4O_MINI_OUTPUT, 8)
-
-
 def run_suite(
     *,
     include_naive: bool = True,
@@ -69,24 +63,26 @@ def run_suite(
 ) -> Scorecard:
     index = index or KnowledgeIndex()
     results: list[CaseResult] = []
-    for scenario in plan_scenarios():
-        results.append(_eval_plan(scenario, "engine"))
-        if include_naive:
-            results.append(_eval_plan(scenario, "naive"))
-    config = _retriever(rag_variant)
-    for scenario in rag_scenarios():
-        results.append(_eval_rag(scenario, rag_variant, index, config))
-    for scenario in coach_scenarios():
-        results.append(_eval_coach(scenario))
+    with silence_tracing():
+        for scenario in plan_scenarios():
+            results.append(_eval_plan(scenario, "engine"))
+            if include_naive:
+                results.append(_eval_plan(scenario, "naive"))
+        config = _retriever(rag_variant)
+        for scenario in rag_scenarios():
+            results.append(_eval_rag(scenario, rag_variant, index, config))
+        for scenario in coach_scenarios():
+            results.append(_eval_coach(scenario))
     return _scorecard(results)
 
 
 def compare_retrievers(index: KnowledgeIndex | None = None) -> dict[str, Scorecard]:
     index = index or KnowledgeIndex()
     cards = {}
-    for variant in ("semantic", "hybrid", "hybrid_rerank", "injury_filter"):
-        results = [_eval_rag(scenario, variant, index, _retriever(variant)) for scenario in rag_scenarios()]
-        cards[variant] = _scorecard(results)
+    with silence_tracing():
+        for variant in ("semantic", "hybrid", "hybrid_rerank", "injury_filter"):
+            results = [_eval_rag(scenario, variant, index, _retriever(variant)) for scenario in rag_scenarios()]
+            cards[variant] = _scorecard(results)
     return cards
 
 

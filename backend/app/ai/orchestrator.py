@@ -17,6 +17,7 @@ from app.engine.types import (
     WorkoutSetLog,
 )
 from app.engine.validate import validate_plan
+from app.obs.tracing import TraceRecorder
 
 
 class AIPlanResult(BaseModel):
@@ -32,13 +33,15 @@ def generate_ai_plan(
     sessions_completed: int = 0,
     llm: StructuredLLM | None = None,
     prompt_version: str | None = None,
+    user_id: str | None = None,
 ) -> AIPlanResult:
     prompt = get_prompt(prompt_version or settings.prompt_version)
+    trace = TraceRecorder("plan_ai", user_id=user_id, prompt_version=prompt.id)
     client = llm if llm is not None else build_llm()
     history = history or []
 
     if client is None:
-        return _fallback(
+        result = _fallback(
             constraints,
             catalog,
             history,
@@ -48,6 +51,7 @@ def generate_ai_plan(
             attempts=0,
             errors=["OPENAI_API_KEY is not set"],
         )
+        return _finish_plan_trace(trace, result)
 
     user_prompt = render_user_prompt(constraints, catalog, history)
     messages: list[dict[str, str]] = [
@@ -61,7 +65,8 @@ def generate_ai_plan(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            parsed = client.parse(messages)
+            with trace.span("llm.parse", attempt=attempt):
+                parsed = client.parse(messages)
         except (LLMParseError, Exception) as exc:
             error = f"parse_error: {exc}"
             errors.append(error)
@@ -73,7 +78,7 @@ def generate_ai_plan(
         plan = hydrate_plan(parsed.parsed, catalog)
         violations = validate_plan(plan, constraints, catalog)
         if not violations:
-            return AIPlanResult(
+            result = AIPlanResult(
                 plan=plan,
                 generation=GenerationMeta(
                     source="llm",
@@ -85,11 +90,12 @@ def generate_ai_plan(
                     attempt_errors=errors,
                 ),
             )
+            return _finish_plan_trace(trace, result)
         error = "; ".join(f"{item.code}: {item.message}" for item in violations)
         errors.append(error)
         messages.append({"role": "user", "content": _retry_message(error)})
 
-    return _fallback(
+    result = _fallback(
         constraints,
         catalog,
         history,
@@ -102,6 +108,7 @@ def generate_ai_plan(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
     )
+    return _finish_plan_trace(trace, result)
 
 
 def hydrate_plan(llm_plan: LLMWorkoutPlan, catalog: Catalog) -> WorkoutPlan:
@@ -177,6 +184,21 @@ def _fallback(
             attempt_errors=errors,
         ),
     )
+
+
+def _finish_plan_trace(trace: TraceRecorder, result: AIPlanResult) -> AIPlanResult:
+    gen = result.generation
+    trace.model = gen.model
+    trace.source = gen.source
+    trace.input_tokens = gen.input_tokens
+    trace.output_tokens = gen.output_tokens
+    trace.response_preview = result.plan.reasoning
+    trace.evaluation = {"source": gen.source, "attempts": gen.attempts}
+    if gen.fallback_reason:
+        trace.status = "fallback"
+        trace.fallback_reason = gen.fallback_reason
+    gen.trace_id = trace.finish()
+    return result
 
 
 def _retry_message(error: str) -> str:
